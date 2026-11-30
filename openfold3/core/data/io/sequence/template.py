@@ -380,8 +380,6 @@ class TemplateData(NamedTuple):
             Coverage of the full query sequence in the template alignment.
         seq (str | None):
             The ungapped template sequence.
-        cif_path (Path | None):
-            Original CIF file path for CIF-direct mode.
     """
 
     index: int
@@ -392,7 +390,6 @@ class TemplateData(NamedTuple):
     seq_id: float
     q_cov: float | None
     seq: str | None
-    cif_path: Path | None = None
 
     def build_residue_idx_map(self) -> np.ndarray:
         """Builds the query-to-template residue index map for a template cache entry.

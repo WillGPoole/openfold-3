@@ -20,6 +20,7 @@ import itertools
 import logging
 import random
 import traceback
+from typing import Any
 
 import pandas as pd
 import torch
@@ -109,6 +110,7 @@ class InferenceDataset(Dataset):
 
         # Templates
         self.template_settings = dataset_config.template
+        self.use_templates = dataset_config.use_templates
         self.template_preprocessor_settings = (
             dataset_config.template_preprocessor_settings
         )
@@ -257,9 +259,16 @@ class InferenceDataset(Dataset):
         """Creates the template features."""
 
         # Expand pre-chain template data
-        assembly_data = {}
+        assembly_data: dict[str, dict[str, Any]] = {}
         for chain in query.chains:
             for chain_id in chain.chain_ids:
+                if chain.template_cif_paths is not None and self.use_templates:
+                    assembly_data[chain_id] = {
+                        "template_cif_paths": chain.template_cif_paths,
+                        "template_cif_chain_ids": chain.template_cif_chain_ids,
+                        "query_sequence": chain.sequence,
+                    }
+                    continue
                 assembly_data[chain_id] = {
                     "template_ids": chain.template_entry_chain_ids,
                     "cache_entry_file_path": chain.template_alignment_file_path,
@@ -277,6 +286,7 @@ class InferenceDataset(Dataset):
             template_structure_array_directory=self.template_preprocessor_settings.structure_array_directory,
             template_file_format=self.template_preprocessor_settings.structure_file_format,
             ccd=self.ccd,
+            cif_direct_min_score=self.template_preprocessor_settings.cif_direct_min_score,
         )
 
         # Featurization

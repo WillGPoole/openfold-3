@@ -30,10 +30,6 @@ from openfold3.core.data.io.sequence.template import (
     parse_entry_chain_id,
 )
 from openfold3.core.data.io.structure.cif import _load_ciffile
-from openfold3.core.data.pipelines.preprocessing.template import (
-    TemplatePreprocessor,
-    TemplatePreprocessorInputInference,
-)
 from openfold3.core.data.primitives.structure.metadata import (
     get_asym_id_to_canonical_seq_dict,
 )
@@ -306,69 +302,6 @@ def test_cif_direct_parser_below_threshold_returns_empty():
     )
 
     assert result == {}
-
-
-def _make_bare_preprocessor(cif_direct_min_score: float = 0.1) -> TemplatePreprocessor:
-    """Build a TemplatePreprocessor with only the fields _parse_templates_from_cif_files reads."""
-    pre = object.__new__(TemplatePreprocessor)
-    pre.create_logs = False
-    pre.cif_direct_min_score = cif_direct_min_score
-    pre.precache_directory = None
-    return pre
-
-
-def test_parse_templates_from_cif_files_auto_select():
-    """_parse_templates_from_cif_files returns one TemplateData per CIF, indexed and tagged with cif_path."""
-    cif_path = MMCIFS_DIR / "2q2k.cif"
-    query_seq_str = _load_chain_id_seq_map(cif_path)["B"]
-
-    pre = _make_bare_preprocessor(cif_direct_min_score=0.1)
-    input_data = TemplatePreprocessorInputInference(
-        query_seq_str=query_seq_str,
-        template_cif_paths=[cif_path],
-    )
-
-    templates = pre._parse_templates_from_cif_files(input_data)
-
-    assert len(templates) == 1
-    template = templates[0]
-    assert template.index == 0
-    assert template.entry_id == "2q2k"
-    assert template.chain_id in {"B", "C"}
-    assert template.cif_path == cif_path
-    assert template.seq_id == pytest.approx(1.0)
-    assert template.q_cov == pytest.approx(1.0)
-
-
-def test_parse_templates_from_cif_files_specified_chain_ids():
-    """When template_cif_chain_ids is provided, only the specified chain is used."""
-    cif_path = MMCIFS_DIR / "2q2k.cif"
-    query_seq_str = _load_chain_id_seq_map(cif_path)["B"]
-
-    pre = _make_bare_preprocessor(cif_direct_min_score=0.1)
-    input_data = TemplatePreprocessorInputInference(
-        query_seq_str=query_seq_str,
-        template_cif_paths=[cif_path],
-        template_cif_chain_ids=["C"],
-    )
-
-    templates = pre._parse_templates_from_cif_files(input_data)
-
-    assert len(templates) == 1
-    assert templates[0].chain_id == "C"
-
-
-def test_parse_templates_from_cif_files_missing_cif_skipped():
-    """Missing CIF paths are skipped rather than raising."""
-    pre = _make_bare_preprocessor(cif_direct_min_score=0.1)
-    input_data = TemplatePreprocessorInputInference(
-        query_seq_str="ACDEFGHIKLMNPQRSTVWY",
-        template_cif_paths=[Path("/nonexistent/path/does_not_exist.cif")],
-    )
-
-    templates = pre._parse_templates_from_cif_files(input_data)
-
-    assert templates == {}
 
 
 def _template_with_alignment(query_aln: str, template_aln: str) -> TemplateData:

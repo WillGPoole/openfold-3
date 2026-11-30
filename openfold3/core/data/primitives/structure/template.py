@@ -26,6 +26,7 @@ import numpy as np
 from biotite.structure import AtomArray
 from biotite.structure.io.pdbx import CIFFile
 
+from openfold3.core.data.io.sequence.template import CifDirectParser
 from openfold3.core.data.io.structure.atom_array import read_atomarray_from_npz
 from openfold3.core.data.io.structure.cif import SkippedStructure, parse_mmcif
 from openfold3.core.data.primitives.featurization.structure import get_token_starts
@@ -37,7 +38,10 @@ from openfold3.core.data.primitives.structure.cleanup import (
     remove_non_CCD_atoms,
     remove_waters,
 )
-from openfold3.core.data.primitives.structure.metadata import get_cif_block
+from openfold3.core.data.primitives.structure.metadata import (
+    get_asym_id_to_canonical_seq_dict,
+    get_cif_block,
+)
 from openfold3.core.data.primitives.structure.template_paths import (
     resolve_template_structure_path,
 )
@@ -66,34 +70,25 @@ class TemplateCacheEntry:
             The PDB+chain ID of the template structure.
         index (int):
             The row index of the template hit in the hmmsearch+hmmalign alignment.
-        release_date (datetime | str):
+        release_date (datetime | str | None):
             The release date of the template structure. The legacy training pipeline
-            writes a "%Y-%m-%d" string, the inference pipeline a datetime.
+            writes a "%Y-%m-%d" string, the inference pipeline a datetime. None for
+            CIF-direct templates, which are never date-filtered.
         idx_map (np.ndarray[int]):
             Dictionary mapping tokens that fall into the crop to corresponding residue
-            indices in the matching alignment.
-        cif_path (Path | None):
-            Original CIF file path for CIF-direct mode."""
+            indices in the matching alignment."""
 
     index: int
-    release_date: datetime | str
+    release_date: datetime | str | None
     idx_map: np.ndarray[int]
-    cif_path: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """Serializes to the plain dict stored under one template ID in the cache npz.
-
-        None-valued fields are omitted so entries stay minimal, and `cif_path` is
-        written as a string.
-        """
-        data = {
+        """Serializes to the plain dict stored under one template ID in a cache npz."""
+        return {
             "index": self.index,
             "release_date": self.release_date,
             "idx_map": self.idx_map,
         }
-        if self.cif_path is not None:
-            data["cif_path"] = str(self.cif_path)
-        return data
 
 
 @dataclasses.dataclass(frozen=False)
@@ -204,10 +199,36 @@ def sample_templates(
 
     template_ids = np.array(template_ids)
 
-    # Load cache metadata before filtering structure arrays. CIF-direct templates
-    # carry their own structure path and do not require a shared array.
-    template_cache_entry = None
-    if template_cache_directory is not None:
+    # Subset the template IDs to only those that have a pre-parsed structure array
+    # Some arrays may be missing due to preprocessing errors
+    if template_structure_array_directory is not None:
+        template_array_paths = []
+        for template_id in template_ids:
+            template_pdb_id = template_id.rsplit("_", 1)[0]
+            template_struct_path = (
+                template_structure_array_directory
+                / f"{template_pdb_id}/{template_id}.{template_file_format}"
+            )
+            if not template_struct_path.exists():
+                logger.warning(f"Template path does not exist: {template_struct_path}")
+            template_array_paths.append(template_struct_path)
+
+        template_ids = template_ids[
+            np.array([p.exists() for p in template_array_paths]).astype(bool)
+        ]
+
+    l = len(template_ids)
+    if l == 0:
+        return {}
+
+    # Sample actual number of templates to use
+    if take_top_k:
+        k = np.min([l, n_templates])
+    else:
+        k = np.min([np.random.randint(0, l + 1), n_templates])
+
+    if k > 0 and template_cache_directory is not None:
+        # From the representative ID during training, the file path during inference
         if "alignment_representative_id" in chain_data:
             if use_roda_monomer_format:
                 template_file_name = (
@@ -226,49 +247,6 @@ def sample_templates(
                 key: value.item() for key, value in template_cache_npz.items()
             }
 
-    # Subset the template IDs to only those that have a pre-parsed structure array
-    # Some arrays may be missing due to preprocessing errors
-    # TODO: add logging for this
-    if template_structure_array_directory is not None:
-        template_array_paths = []
-        for template_id in template_ids:
-            template_pdb_id = template_id.split("_")[0]
-            template_struct_path = (
-                template_structure_array_directory
-                / f"{template_pdb_id}/{template_id}.{template_file_format}"
-            )
-
-            has_direct_cif = (
-                template_cache_entry is not None
-                and "cif_path" in template_cache_entry[template_id]
-            )
-            if not template_struct_path.exists() and not has_direct_cif:
-                logger.warning(f"Template path does not exist: {template_struct_path}")
-
-            template_array_paths.append(template_struct_path)
-
-        template_ids = template_ids[
-            np.array(
-                [
-                    p.exists() or "cif_path" in template_cache_entry[template_id]
-                    for p, template_id in zip(
-                        template_array_paths, template_ids, strict=True
-                    )
-                ]
-            ).astype(bool)
-        ]
-
-    l = len(template_ids)
-    if l == 0:
-        return {}
-
-    # Sample actual number of templates to use
-    if take_top_k:
-        k = np.min([l, n_templates])
-    else:
-        k = np.min([np.random.randint(0, l + 1), n_templates])
-
-    if k > 0 and template_cache_directory is not None:
         # Randomly sample k templates (core PDB training sets) or take top k templates
         # (distillation, inference sets)
         if take_top_k:
@@ -276,17 +254,11 @@ def sample_templates(
         else:
             sampled_template_ids = np.random.choice(template_ids, k, replace=False)
 
-        # Wrap each subdict in a TemplateCacheEntry
         return {
             template_id: TemplateCacheEntry(
                 index=template_cache_entry[template_id]["index"],
                 release_date=template_cache_entry[template_id]["release_date"],
                 idx_map=template_cache_entry[template_id]["idx_map"],
-                cif_path=(
-                    Path(template_cache_entry[template_id]["cif_path"])
-                    if "cif_path" in template_cache_entry[template_id]
-                    else None
-                ),
             )
             for template_id in sampled_template_ids
         }
@@ -340,7 +312,6 @@ def parse_template_structure(
     template_file_format: str,
     ccd: CIFFile | None,
     cif_assembly_cache: dict[str, tuple] | None = None,
-    cif_path: Path | None = None,
 ) -> AtomArray:
     """Parses the template structure for the given chain.
 
@@ -360,43 +331,25 @@ def parse_template_structure(
             Optional cache dictionary mapping PDB IDs to (cif_file, atom_array_assembly)
             tuples. Used to avoid re-parsing the same CIF file when multiple chains from
             the same structure are needed.
-        cif_path (Path | None):
-            Direct path to the CIF file for CIF-direct mode.
 
     Raises:
         ValueError:
             If neither template_structure_array_directory nor
-            template_structures_directory nor cif_path is provided.
+            template_structures_directory is provided.
 
     Returns:
         AtomArray:
             The cleaned up template atom array for the given chain.
     """
-    # The entry ID comes from the CIF filename and may contain underscores.
+    # Split from the right: entry IDs may contain underscores
     entry_id, chain_id = template_pdb_chain_id.rsplit("_", 1)
 
     # Initialize cache if not provided
     if cif_assembly_cache is None:
         cif_assembly_cache = {}
 
-    # CIF-direct paths are authoritative, even when a shared array exists.
-    if cif_path is not None:
-        cache_key = str(cif_path)
-        if cache_key in cif_assembly_cache:
-            cif_file, atom_array_template_assembly = cif_assembly_cache[cache_key]
-        else:
-            result = parse_mmcif(cif_path)
-            if isinstance(result, SkippedStructure):
-                return None
-            cif_file, atom_array_template_assembly = result
-            cif_assembly_cache[cache_key] = (cif_file, atom_array_template_assembly)
-
-        atom_array_template_chain = clean_template_atom_array(
-            atom_array_template_assembly, cif_file, chain_id, ccd
-        )
-
     # Parse the pre-parsed template structure array
-    elif template_structure_array_directory is not None:
+    if template_structure_array_directory is not None:
         template_structure_array_file = (
             template_structure_array_directory
             / f"{entry_id}/{entry_id}_{chain_id}.{template_file_format}"
@@ -446,7 +399,7 @@ def parse_template_structure(
     else:
         raise ValueError(
             "Either template_structure_array_directory or "
-            "template_structures_directory or cif_path must be provided."
+            "template_structures_directory must be provided."
         )
 
     return atom_array_template_chain
@@ -687,7 +640,6 @@ def align_template_to_query(
             template_file_format,
             ccd,
             cif_assembly_cache=cif_assembly_cache,
-            cif_path=cropped_cache_entry.cif_path,
         )
         if atom_array_template_chain is None:
             continue
@@ -699,5 +651,146 @@ def align_template_to_query(
             atom_array_query_chain,
             atom_array_template_chain,
         )
+
+    return template_slices
+
+
+def build_direct_template_slices(
+    cif_paths: list[Path],
+    cif_chain_ids: list[str | None] | None,
+    query_sequence: str,
+    atom_array_query_chain: "AtomArray[Any]",
+    n_templates: int,
+    min_score: float,
+    ccd: CIFFile | None,
+    cif_assembly_cache: dict[str, tuple[CIFFile, "AtomArray[Any]"]] | None = None,
+) -> list[TemplateSlice]:
+    """Builds template slices from user-pinned CIF files (CIF-direct mode).
+
+    Each file is parsed once and supplies both the alignment and the coordinates. No
+    template cache, precache or structure array is read or written, and nothing is
+    fetched, so edits to a pinned file always take effect. Missing or unparseable files
+    are skipped with a warning.
+
+    Args:
+        cif_paths (list[Path]):
+            The pinned template CIF files.
+        cif_chain_ids (list[str | None] | None):
+            Per-file chain to use, positionally paired with `cif_paths`. None entries
+            (or None overall) select the best-aligning chain automatically.
+        query_sequence (str):
+            The query chain sequence.
+        atom_array_query_chain (AtomArray):
+            The query atom array for the current chain.
+        n_templates (int):
+            The max number of templates to keep, best identity x coverage first.
+        min_score (float):
+            Minimum identity x coverage for a template chain to be used.
+        ccd (CIFFile | None):
+            Parsed CCD file.
+        cif_assembly_cache (dict[str, tuple] | None):
+            Per-sample cache of parsed files, shared between chains of one query.
+
+    Returns:
+        list[TemplateSlice]:
+            The template slices aligned to the query chain.
+    """
+    if cif_assembly_cache is None:
+        cif_assembly_cache = {}
+
+    # Each file contributes at most its single best-aligning chain
+    parser = CifDirectParser(max_sequences=1, min_score_threshold=min_score)
+
+    query_chain_id = str(atom_array_query_chain.chain_id[0])
+    hits = []
+    for idx, cif_path in enumerate(cif_paths):
+        cif_path = Path(cif_path)
+        cache_key = str(cif_path)
+        if cache_key not in cif_assembly_cache:
+            if not cif_path.exists():
+                logger.warning(
+                    "CIF Direct: Template CIF not found, skipping: %s", cif_path
+                )
+                continue
+            try:
+                result = parse_mmcif(cif_path)
+            except Exception as e:
+                logger.warning(
+                    "CIF Direct: Template CIF %s could not be parsed: %s",
+                    cif_path,
+                    e,
+                )
+                continue
+            if isinstance(result, SkippedStructure):
+                logger.warning(
+                    "CIF Direct: Template CIF %s skipped: %s",
+                    cif_path,
+                    result.reason,
+                )
+                continue
+            cif_assembly_cache[cache_key] = result
+        cif_file, atom_array_template_assembly = cif_assembly_cache[cache_key]
+
+        templates = parser(
+            cif_file_path=cif_path,
+            query_seq_str=query_sequence,
+            chain_id_seq_map=get_asym_id_to_canonical_seq_dict(cif_file),
+            specified_chain_id=cif_chain_ids[idx] if cif_chain_ids else None,
+        )
+        if templates:
+            hits.append(
+                (templates[0], cif_file, atom_array_template_assembly, cif_path)
+            )
+
+    hits.sort(key=lambda hit: hit[0].seq_id * (hit[0].q_cov or 0.0), reverse=True)
+
+    template_slices: list[TemplateSlice] = []
+    selected_count = 0
+    for index, (
+        template,
+        cif_file,
+        atom_array_template_assembly,
+        cif_path,
+    ) in enumerate(hits[:n_templates]):
+        cache_entry = subset_template_index_map(
+            TemplateCacheEntry(
+                index=index,
+                release_date=None,
+                idx_map=template.build_residue_idx_map(),
+            ),
+            atom_array_query_chain,
+        )
+        if cache_entry is None:
+            continue
+        slice_count = len(template_slices)
+        map_token_pos_to_template_residues(
+            template_slices,
+            cache_entry,
+            atom_array_query_chain,
+            clean_template_atom_array(
+                atom_array_template_assembly, cif_file, template.chain_id, ccd
+            ),
+        )
+        if len(template_slices) > slice_count:
+            selected_count += 1
+            logger.info(
+                "CIF Direct: Using direct template CIF %s chain %s for query chain %s "
+                "(identity=%.3f, coverage=%.3f, score=%.3f)",
+                cif_path,
+                template.chain_id,
+                query_chain_id,
+                template.seq_id,
+                template.q_cov or 0.0,
+                template.seq_id * (template.q_cov or 0.0),
+            )
+
+    logger.info(
+        "CIF Direct: Direct template selection for query chain %s: %d candidate(s), "
+        "%d template(s) used (limit %d)",
+        query_chain_id,
+        len(hits),
+        selected_count,
+        n_templates,
+    )
 
     return template_slices

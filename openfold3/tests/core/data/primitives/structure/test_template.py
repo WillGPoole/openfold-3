@@ -13,20 +13,31 @@
 # limitations under the License.
 
 import dataclasses
+import gzip
+import shutil
 from pathlib import Path
 
 import numpy as np
 import pytest
+from biotite.structure import AtomArray
+from biotite.structure.io import pdbx
 
 import openfold3
-from openfold3.core.data.io.structure.atom_array import write_atomarray_to_npz
-from openfold3.core.data.io.structure.cif import parse_mmcif
+from openfold3.core.data.io.structure.cif import _load_ciffile, parse_mmcif
+from openfold3.core.data.pipelines.sample_processing.template import (
+    process_template_structures_of3,
+)
 from openfold3.core.data.primitives.structure.component import BiotiteCCDWrapper
+from openfold3.core.data.primitives.structure.metadata import (
+    get_asym_id_to_canonical_seq_dict,
+)
 from openfold3.core.data.primitives.structure.template import (
-    TemplateCacheEntry,
+    TemplateSlice,
+    build_direct_template_slices,
     parse_template_structure,
     sample_templates,
 )
+from openfold3.core.data.primitives.structure.tokenization import tokenize_atom_array
 from openfold3.tests.utils.template_helpers import (
     TEMPLATE_ID,
     make_cache_entry,
@@ -35,6 +46,8 @@ from openfold3.tests.utils.template_helpers import (
 )
 
 MMCIFS_DIR = Path(openfold3.__file__).parent / "tests" / "test_data" / "mmcifs"
+# 2q2k chains B and C are identical 70-residue proteins
+TEMPLATE_CIF = MMCIFS_DIR / "2q2k.cif"
 
 
 def _cache_entry():
@@ -121,123 +134,195 @@ def test_sample_templates_cache_directory_gate(
     )
 
 
-def test_sample_templates_preserves_direct_cif_path(tmp_path):
-    direct_cif_path = tmp_path / "3mb6.cif.gz"
-    cache_npz = write_cache_npz(
-        tmp_path / "chainA.npz",
-        {
-            TEMPLATE_ID: TemplateCacheEntry(
-                index=0,
-                release_date="2000-01-01",
-                idx_map=np.asarray([[1, 1], [2, 2]]),
-                cif_path=direct_cif_path,
-            )
-        },
-    )
-
-    actual = sample_templates(
-        assembly_data=_assembly_data(cache_npz),
-        template_cache_directory=tmp_path,
-        n_templates=1,
-        take_top_k=True,
-        chain_id="A",
-        template_structure_array_directory=None,
-        template_file_format="cif",
-    )
-
-    assert actual[TEMPLATE_ID].cif_path == direct_cif_path
-
-
-def test_sample_templates_array_filter_spares_pinned_templates(tmp_path):
-    """Pinned CIF templates do not require a preparsed structure array."""
-    array_dir = tmp_path / "arrays"
-    array_dir.mkdir()
-    direct_cif_path = tmp_path / "custom_template.cif"
-    cache_npz = write_cache_npz(
-        tmp_path / "chainA.npz",
-        {
-            TEMPLATE_ID: TemplateCacheEntry(
-                index=0,
-                release_date="2000-01-01",
-                idx_map=np.asarray([[1, 1], [2, 2]]),
-                cif_path=direct_cif_path,
-            )
-        },
-    )
-
-    actual = sample_templates(
-        assembly_data=_assembly_data(cache_npz),
-        template_cache_directory=tmp_path,
-        n_templates=1,
-        take_top_k=True,
-        chain_id="A",
-        template_structure_array_directory=array_dir,
-        template_file_format="npz",
-    )
-
-    assert list(actual) == [TEMPLATE_ID]
-
-
-def test_cif_direct_path_takes_precedence_over_structure_array(
-    tmp_path, biotite_ccd_wrapper
-):
-    """Pinned CIF coordinates are used even when a structure array exists."""
-    pinned_path = (
-        Path(openfold3.__file__).parent / "tests" / "test_data" / "mmcifs" / "1ubq.cif"
-    )
-    decoy_path = (
-        Path(openfold3.__file__).parent / "tests" / "test_data" / "mmcifs" / "1a8q.cif"
-    )
-    parsed_decoy = parse_mmcif(decoy_path)
-    assert not hasattr(parsed_decoy, "reason")
-    _, decoy_array = parsed_decoy
-    array_path = tmp_path / "1ubq" / "1ubq_A.npz"
-    array_path.parent.mkdir()
-    write_atomarray_to_npz(decoy_array, array_path)
-
-    actual = parse_template_structure(
-        template_structures_directory=None,
-        template_structure_array_directory=tmp_path,
-        template_pdb_chain_id="1ubq_A",
-        template_file_format="npz",
-        ccd=biotite_ccd_wrapper,
-        cif_path=pinned_path,
-    )
-    expected = parse_template_structure(
-        template_structures_directory=None,
-        template_structure_array_directory=None,
-        template_pdb_chain_id="1ubq_A",
-        template_file_format="npz",
-        ccd=biotite_ccd_wrapper,
-        cif_path=pinned_path,
-    )
-
-    assert actual is not None and expected is not None
-    assert actual.array_length() == expected.array_length()
-    np.testing.assert_array_equal(actual.coord, expected.coord)
-
-
-def test_cif_direct_template_id_with_underscores_is_parsed(tmp_path):
-    """A pinned filename containing underscores must still resolve to a chain.
-
-    Template IDs are `f"{entry_id}_{chain_id}"`, and in CIF-direct mode the entry ID is
-    the pinned file's stem -- which users routinely give names like `6TEL_relaxed` or
-    `model_1_rank_2`. Splitting on every underscore rather than the last one makes the
-    whole query die with "too many values to unpack", after preprocessing has already
-    accepted the template.
-
-    Regression test for https://github.com/aqlaboratory/openfold-3/issues/406
-    """
-    pinned = MMCIFS_DIR / "1ubq.cif"
-    template_id = "1ubq_not_a_pdb_id_A"
+def test_template_id_with_underscores_is_parsed(tmp_path):
+    """Entry IDs may contain underscores, so template IDs split on the last one."""
+    structure_dir = tmp_path / "structures"
+    structure_dir.mkdir()
+    shutil.copy(MMCIFS_DIR / "1ubq.cif", structure_dir / "my_model_1.cif")
 
     parsed = parse_template_structure(
-        template_structures_directory=None,
+        template_structures_directory=structure_dir,
         template_structure_array_directory=None,
-        template_pdb_chain_id=template_id,
+        template_pdb_chain_id="my_model_1_A",
         template_file_format="cif",
         ccd=BiotiteCCDWrapper(),
-        cif_path=pinned,
     )
 
     assert parsed is not None and parsed.array_length() > 0
+
+
+# ---------------------------------------------------------------------------
+# CIF-direct templates: built from the pinned file at featurization
+# ---------------------------------------------------------------------------
+
+
+def _query_chain(chain_id: str = "B") -> AtomArray:
+    atom_array = parse_mmcif(TEMPLATE_CIF).atom_array
+    chain = atom_array[atom_array.label_asym_id == chain_id]
+    tokenize_atom_array(chain)
+    return chain
+
+
+def _query_sequence(chain_id: str = "B") -> str:
+    return get_asym_id_to_canonical_seq_dict(_load_ciffile(TEMPLATE_CIF))[chain_id]
+
+
+def _build(
+    cif_paths,
+    cif_chain_ids=None,
+    n_templates=4,
+    min_score=0.1,
+):
+    return build_direct_template_slices(
+        cif_paths=cif_paths,
+        cif_chain_ids=cif_chain_ids,
+        query_sequence=_query_sequence(),
+        atom_array_query_chain=_query_chain(),
+        n_templates=n_templates,
+        min_score=min_score,
+        ccd=BiotiteCCDWrapper(),
+    )
+
+
+def _coords(slices: list[TemplateSlice]) -> np.ndarray:
+    return np.concatenate([s.atom_array.coord for s in slices])
+
+
+def _shifted_copy(destination: Path, shift: float) -> Path:
+    cif = pdbx.CIFFile.read(str(TEMPLATE_CIF))
+    atom_site = cif.block["atom_site"]
+    for axis in ("Cartn_x", "Cartn_y", "Cartn_z"):
+        atom_site[axis] = pdbx.CIFColumn(atom_site[axis].as_array(float) + shift)
+    cif.write(str(destination))
+    return destination
+
+
+@pytest.mark.parametrize("filename", ["2q2k.cif", "my_model_1.cif", "model.cif.gz"])
+def test_direct_template_any_filename(tmp_path, filename):
+    """A pinned file is used whatever its name: PDB ID, underscores or gzip."""
+    pinned = tmp_path / filename
+    if filename.endswith(".gz"):
+        with TEMPLATE_CIF.open("rb") as src, gzip.open(pinned, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+    else:
+        shutil.copy(TEMPLATE_CIF, pinned)
+
+    slices = _build([pinned])
+
+    assert len(slices) == 1
+    np.testing.assert_array_equal(_coords(slices), _coords(_build([TEMPLATE_CIF])))
+
+
+def test_direct_template_edits_take_effect(tmp_path):
+    """Editing a pinned file changes the template: nothing is cached across calls."""
+    pinned = shutil.copy(TEMPLATE_CIF, tmp_path / "2q2k.cif")
+    before = _coords(_build([pinned]))
+
+    _shifted_copy(pinned, shift=10.0)
+    after = _coords(_build([pinned]))
+
+    np.testing.assert_allclose(after, before + 10.0, atol=1e-3)
+
+
+def test_direct_template_ignores_same_name_decoys(tmp_path):
+    """Structure directories and arrays named like the pinned file are never read."""
+    pinned = shutil.copy(TEMPLATE_CIF, tmp_path / "2q2k.cif")
+    decoy_dir = tmp_path / "structures"
+    decoy_dir.mkdir()
+    _shifted_copy(decoy_dir / "2q2k.cif", shift=50.0)
+    query_chain = _query_chain()
+
+    collection = process_template_structures_of3(
+        atom_array=query_chain,
+        n_templates=4,
+        take_top_k=True,
+        min_n_tokens_per_chain=5,
+        template_cache_directory=None,
+        assembly_data={
+            chain_id: {
+                "template_cif_paths": [pinned],
+                "template_cif_chain_ids": None,
+                "query_sequence": _query_sequence(),
+            }
+            for chain_id in np.unique(query_chain.chain_id)
+        },
+        template_structures_directory=decoy_dir,
+        template_structure_array_directory=tmp_path / "arrays",
+        template_file_format="cif",
+        ccd=BiotiteCCDWrapper(),
+    )
+
+    (slices,) = collection.template_slices.values()
+    np.testing.assert_array_equal(_coords(slices), _coords(_build([TEMPLATE_CIF])))
+
+
+def test_direct_template_without_directories(tmp_path):
+    """Direct templates need no structure directory or array directory."""
+    query_chain = _query_chain()
+
+    collection = process_template_structures_of3(
+        atom_array=query_chain,
+        n_templates=4,
+        take_top_k=True,
+        min_n_tokens_per_chain=5,
+        template_cache_directory=None,
+        assembly_data={
+            chain_id: {
+                "template_cif_paths": [TEMPLATE_CIF],
+                "template_cif_chain_ids": None,
+                "query_sequence": _query_sequence(),
+            }
+            for chain_id in np.unique(query_chain.chain_id)
+        },
+        template_structures_directory=None,
+        template_structure_array_directory=None,
+        template_file_format="cif",
+        ccd=BiotiteCCDWrapper(),
+    )
+
+    assert [len(s) for s in collection.template_slices.values()] == [1]
+
+
+def test_direct_template_missing_file_warns_and_continues(tmp_path, caplog):
+    missing = tmp_path / "missing.cif"
+
+    slices = _build([missing, TEMPLATE_CIF])
+
+    assert len(slices) == 1
+    assert str(missing) in caplog.text
+
+
+def test_direct_template_unparseable_file_warns_and_continues(tmp_path, caplog):
+    broken = tmp_path / "broken.cif"
+    broken.write_text("not a cif")
+
+    slices = _build([broken, TEMPLATE_CIF])
+
+    assert len(slices) == 1
+    assert str(broken) in caplog.text
+
+
+def test_direct_template_logs_at_info_level(caplog):
+    slices = _build([TEMPLATE_CIF])
+
+    assert len(slices) == 1
+    assert "CIF Direct: Using direct template CIF" in caplog.text
+    assert "CIF Direct: Direct template selection" in caplog.text
+
+
+def test_direct_template_specified_chain_is_used():
+    slices = _build([TEMPLATE_CIF], cif_chain_ids=["C"])
+
+    (template_slice,) = slices
+    assert set(template_slice.atom_array.label_asym_id) == {"C"}
+
+
+def test_direct_template_n_templates_cap(tmp_path):
+    copy = shutil.copy(TEMPLATE_CIF, tmp_path / "copy.cif")
+
+    assert len(_build([TEMPLATE_CIF, copy], n_templates=1)) == 1
+    assert len(_build([TEMPLATE_CIF, copy], n_templates=2)) == 2
+
+
+def test_direct_template_below_min_score_is_dropped():
+    assert _build([TEMPLATE_CIF], min_score=1.01) == []

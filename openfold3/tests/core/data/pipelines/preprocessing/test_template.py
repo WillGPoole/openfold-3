@@ -18,7 +18,6 @@ Train-mode tests live in test_template_train.py.
 """
 
 import getpass
-import gzip
 import os
 import shutil
 from datetime import datetime
@@ -26,9 +25,7 @@ from pathlib import Path
 from typing import Literal
 from unittest.mock import patch
 
-import numpy as np
 import pytest
-from biotite.structure.io import pdbx
 
 import openfold3
 from openfold3.core.data.io.sequence.template import TemplateData
@@ -40,7 +37,6 @@ from openfold3.core.data.pipelines.preprocessing.template import (
     TemplatePreprocessorInputInference,
     TemplatePreprocessorSettings,
     TemplateStructurePreprocessor,
-    _get_cif_entry_id_and_filename,
     build_template_cache_key,
     collate_data_logs,
     data_log_to_tsv,
@@ -69,8 +65,8 @@ from openfold3.projects.of3_all_atom.config.inference_query_format import (
         ("3mb6.cif.gz", "3mb6", "3mb6.cif.gz"),
     ],
 )
-def test_get_cif_entry_id_and_filename(filename, entry_id, normalized_filename):
-    result = _get_cif_entry_id_and_filename(Path(filename))
+def test_template_entry_from_cif_path(filename, entry_id, normalized_filename):
+    result = TemplateEntry.from_cif_path(Path(filename))
     assert result == TemplateEntry(entry_id=entry_id, path=Path(normalized_filename))
     assert result.filename == normalized_filename
 
@@ -81,9 +77,9 @@ def test_cif_entry_is_immutable():
         entry.entry_id = "other"
 
 
-def test_get_cif_entry_id_and_filename_rejects_unsupported_suffix():
+def test_template_entry_from_cif_path_rejects_unsupported_suffix():
     with pytest.raises(ValueError, match="must end in '.cif' or '.cif.gz'"):
-        _get_cif_entry_id_and_filename(Path("3mb6.pdb"))
+        TemplateEntry.from_cif_path(Path("3mb6.pdb"))
 
 
 def _make_template(
@@ -347,93 +343,35 @@ _no_file_io = patch.object(
 )
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        pytest.param({}, id="no_source_declared"),
-        pytest.param({"cif_paths": []}, id="empty_cif_list"),
-        pytest.param({"cif_paths": None}, id="explicit_none"),
-    ],
-)
-def test_build_template_cache_key_without_a_source_is_none(kwargs):
-    """A chain that declares no template source has no cache entry to look up."""
-    assert build_template_cache_key(sequence=_SEQ, **kwargs) is None
-
-
-@pytest.mark.parametrize(
-    "kwargs, expected_source_part",
-    [
-        pytest.param(
-            {"aln_path": Path("/msas/rep0/colabfold_template.m8")},
-            "aln-colabfold_template.m8",
-            id="alignment_mode_colabfold_m8",
-        ),
-        pytest.param(
-            {"cif_paths": [Path("/templates/1y57.cif")], "cif_chain_ids": ["A"]},
-            "cif-1y57.cif|A",
-            id="cif_direct_chain_pinned",
-        ),
-        pytest.param(
-            {"cif_paths": [Path("/templates/1y57.cif")]},
-            "cif-1y57.cif|None",
-            id="cif_direct_chain_auto_selected",
-        ),
-        pytest.param(
-            {
-                "cif_paths": [Path("/t/a.cif"), Path("/t/b.cif")],
-                "cif_chain_ids": ["A", "B"],
-            },
-            "cif-a.cif|A|b.cif|B",
-            id="cif_direct_two_files",
-        ),
-        pytest.param(
-            # Declared in the other order, same (file, chain) pairing -> same key.
-            {
-                "cif_paths": [Path("/t/b.cif"), Path("/t/a.cif")],
-                "cif_chain_ids": ["B", "A"],
-            },
-            "cif-a.cif|A|b.cif|B",
-            id="cif_declaration_order_is_irrelevant",
-        ),
-        pytest.param(
-            # Chain IDs are positional, so swapping them is a different request.
-            {
-                "cif_paths": [Path("/t/a.cif"), Path("/t/b.cif")],
-                "cif_chain_ids": ["B", "A"],
-            },
-            "cif-a.cif|B|b.cif|A",
-            id="cif_chain_pairing_is_preserved",
-        ),
-    ],
-)
 @_no_file_io
-def test_build_template_cache_key_shape(kwargs, expected_source_part):
-    """`seq-<hash of the sequence>.<aln|cif>-<hash of the source>`."""
-    key = build_template_cache_key(sequence=_SEQ, **kwargs)
+def test_build_template_cache_key_shape():
+    """`seq-<hash of the sequence>.aln-<hash of the alignment>`."""
+    key = build_template_cache_key(
+        sequence=_SEQ, aln_path=Path("/msas/rep0/colabfold_template.m8")
+    )
 
-    assert key == f"{_SEQ_PART}.{expected_source_part}"
+    assert key == f"{_SEQ_PART}.aln-colabfold_template.m8"
 
 
 @_no_file_io
 def test_build_template_cache_key_separates_sources_for_one_sequence():
     """The regression this key exists for (issue #294 follow-up).
 
-    Queries sharing a sequence but declaring different template sources must not
-    share a cache entry, while the shared `seq-` half stays visible so a directory
-    listing still shows they are the same sequence.
+    Queries sharing a sequence but declaring different alignments must not share a
+    cache entry, while the shared `seq-` half stays visible so a directory listing
+    still shows they are the same sequence.
     """
     keys = [
         build_template_cache_key(sequence=_SEQ, aln_path=Path("/msas/cf.m8")),
-        build_template_cache_key(sequence=_SEQ, cif_paths=[Path("/t/1y57.cif")]),
-        build_template_cache_key(sequence=_SEQ, cif_paths=[Path("/t/2src.cif")]),
+        build_template_cache_key(sequence=_SEQ, aln_path=Path("/msas/custom.a3m")),
     ]
 
     assert all(key.startswith(f"{_SEQ_PART}.") for key in keys)
-    assert len(set(keys)) == 3
+    assert len(set(keys)) == 2
 
-    # ...and the same source under a different sequence is a different entry too.
+    # ...and the same alignment under a different sequence is a different entry too.
     other_sequence = build_template_cache_key(
-        sequence="GHIKL", cif_paths=[Path("/t/1y57.cif")]
+        sequence="GHIKL", aln_path=Path("/msas/cf.m8")
     )
     assert not other_sequence.startswith(f"{_SEQ_PART}.")
 
@@ -448,49 +386,11 @@ def test_input_inference_alignment_only_valid():
         aln_path=Path("/some/aln.sto"), query_seq_str="ACDEF"
     )
     assert inp.aln_path == Path("/some/aln.sto")
-    assert inp.template_cif_paths is None
 
 
-def test_input_inference_cif_only_valid():
-    inp = TemplatePreprocessorInputInference(
-        query_seq_str="ACDEF",
-        template_cif_paths=[Path("/some/t.cif")],
-        template_cif_chain_ids=["A"],
-    )
-    assert inp.template_cif_paths == [Path("/some/t.cif")]
-
-
-@pytest.mark.parametrize(
-    "kwargs, match",
-    [
-        pytest.param(
-            dict(
-                aln_path=Path("/a.sto"),
-                query_seq_str="ACDEF",
-                template_cif_paths=[Path("/t.cif")],
-            ),
-            "Cannot provide both",
-            id="both_aln_and_cif_paths",
-        ),
-        pytest.param(
-            dict(query_seq_str="ACDEF", template_cif_chain_ids=["A"]),
-            "requires 'template_cif_paths'",
-            id="chain_ids_without_cif_paths",
-        ),
-        pytest.param(
-            dict(
-                query_seq_str="ACDEF",
-                template_cif_paths=[Path("/t.cif")],
-                template_cif_chain_ids=["A", "B"],
-            ),
-            "Length mismatch",
-            id="chain_ids_length_mismatch",
-        ),
-    ],
-)
-def test_input_inference_invalid(kwargs, match):
-    with pytest.raises(ValueError, match=match):
-        TemplatePreprocessorInputInference(**kwargs)
+def test_input_inference_requires_alignment():
+    with pytest.raises(ValueError, match="aln_path"):
+        TemplatePreprocessorInputInference(query_seq_str="ACDEF")
 
 
 def test_settings_rejects_unsupported_structure_format(tmp_path):
@@ -535,12 +435,19 @@ def test_settings_derives_default_directories(tmp_path):
 
 def test_template_directories_are_created_when_preprocessing_starts(tmp_path):
     output_directory = tmp_path / "template_data"
+    structure_directory = tmp_path / "template_structures"
+    structure_directory.mkdir()
+    shutil.copy(MMCIFS_DIR / TEMPLATE_CIF, structure_directory / TEMPLATE_CIF)
     settings = TemplatePreprocessorSettings(
+        output_directory=output_directory,
+        structure_directory=structure_directory,
+        fetch_missing_structures=False,
         create_precache=True,
         preparse_structures=True,
         create_logs=True,
+        n_processes=1,
+        worker_pool="thread",
     )
-    settings._set_inference_output_directory(output_directory)
 
     assert settings.precache_directory == output_directory / "template_precache"
     assert (
@@ -550,17 +457,44 @@ def test_template_directories_are_created_when_preprocessing_starts(tmp_path):
     assert settings.log_directory == output_directory / "template_logs"
     assert not output_directory.exists()
 
-    preprocessor = TemplatePreprocessor(
-        input_set=InferenceQuerySet(queries={}),
-        config=settings,
-    )
-    preprocessor._ensure_output_directories()
+    query_set = _two_source_query_set(tmp_path, ["q_custom"])
+    TemplatePreprocessor(input_set=query_set, config=settings)()
 
     assert settings.structure_directory.is_dir()
     assert settings.cache_directory.is_dir()
     assert settings.precache_directory.is_dir()
     assert settings.structure_array_directory.is_dir()
     assert settings.log_directory.is_dir()
+
+
+def test_direct_only_query_does_not_create_preprocessing_directories(tmp_path, caplog):
+    cif_path = _write_file(tmp_path / "direct.cif", "data_")
+    query = Query(
+        chains=[
+            Chain(
+                molecule_type="protein",
+                chain_ids=["A"],
+                sequence="ACDEF",
+                template_cif_paths=[cif_path],
+            )
+        ]
+    )
+    output_directory = tmp_path / "template_data"
+    settings = TemplatePreprocessorSettings(
+        output_directory=output_directory,
+        create_precache=True,
+        create_logs=True,
+    )
+
+    TemplatePreprocessor(
+        input_set=InferenceQuerySet(queries={"q0": query}), config=settings
+    )()
+
+    assert "Pinned CIF templates" in caplog.text
+    assert "handled during featurization" in caplog.text
+    assert not output_directory.exists()
+    assert not settings.precache_directory.exists()
+    assert not settings.log_directory.exists()
 
 
 def test_inference_replaces_only_implicit_template_paths(tmp_path):
@@ -573,7 +507,7 @@ def test_inference_replaces_only_implicit_template_paths(tmp_path):
     assert settings.output_directory == output_directory
     assert settings.structure_directory == output_directory / "template_structures"
     assert settings.cache_directory == explicit_cache
-    assert explicit_cache.is_dir()
+    assert not explicit_cache.exists()
     assert not output_directory.exists()
 
 
@@ -729,8 +663,8 @@ def test_parse_inference_query_set_alignment_mode_dedup(tmp_path):
     assert set(pre.inputs) == {template_input.cache_key}
 
 
-def test_parse_inference_query_set_cif_mode_dedup(tmp_path):
-    """CIF-direct chains dedup by (sorted cif paths, chain ids) key."""
+def test_parse_inference_query_set_skips_cif_direct_chains(tmp_path):
+    """CIF-direct chains are built at featurization and never preprocessed."""
     cif1 = _write_file(tmp_path / "t1.cif", "data_")
     cif2 = _write_file(tmp_path / "t2.cif", "data_")
     query = Query(
@@ -742,22 +676,6 @@ def test_parse_inference_query_set_cif_mode_dedup(tmp_path):
                 template_cif_paths=[cif1, cif2],
                 template_cif_chain_ids=["A", "B"],
             ),
-            # Same path set + chain ids -> deduplicated.
-            Chain(
-                molecule_type="protein",
-                chain_ids=["B"],
-                sequence="ACDEF",
-                template_cif_paths=[cif1, cif2],
-                template_cif_chain_ids=["A", "B"],
-            ),
-            # Same paths, different chain ids -> distinct key, kept.
-            Chain(
-                molecule_type="protein",
-                chain_ids=["D"],
-                sequence="GHIKL",
-                template_cif_paths=[cif1, cif2],
-                template_cif_chain_ids=["C", "D"],
-            ),
         ]
     )
     iqs = InferenceQuerySet(queries={"q0": query})
@@ -765,9 +683,7 @@ def test_parse_inference_query_set_cif_mode_dedup(tmp_path):
 
     pre._parse_inference_query_set()
 
-    assert len(pre.inputs) == 2
-    assert all(inp.template_cif_paths is not None for inp in pre.inputs.values())
-    assert set(pre.inputs) == {inp.cache_key for inp in pre.inputs.values()}
+    assert pre.inputs == {}
 
 
 def test_parse_inference_query_set_no_template_data_skipped(tmp_path):
@@ -830,16 +746,27 @@ def test_update_inference_query_set(tmp_path):
 
 
 def test_update_inference_query_set_skips_chains_without_template_input(tmp_path):
-    """A chain that asked for no templates must not inherit another query's cache
-    entry just because the two share a sequence."""
+    """Chains without an alignment, incl. CIF-direct ones, must not inherit another
+    query's cache entry just because they share a sequence."""
     seq = "ACDEFGHIK"
+    aln_path = _write_file(tmp_path / "aln.m8")
     cif_path = _write_file(tmp_path / "1abc.cif")
-    key = build_template_cache_key(sequence=seq, cif_paths=[cif_path])
+    key = build_template_cache_key(sequence=seq, aln_path=aln_path)
     _write_file(tmp_path / f"{key}.npz")
 
     iqs = InferenceQuerySet(
         queries={
             "with_templates": Query(
+                chains=[
+                    Chain(
+                        molecule_type="protein",
+                        chain_ids=["A"],
+                        sequence=seq,
+                        template_alignment_file_path=aln_path,
+                    )
+                ]
+            ),
+            "cif_direct": Query(
                 chains=[
                     Chain(
                         molecule_type="protein",
@@ -864,11 +791,12 @@ def test_update_inference_query_set_skips_chains_without_template_input(tmp_path
     pre._update_inference_query_set()
 
     with_templates = pre.input_set.queries["with_templates"].chains[0]
-    without_templates = pre.input_set.queries["without_templates"].chains[0]
     assert with_templates.template_alignment_file_path == tmp_path / f"{key}.npz"
     assert with_templates.template_entry_chain_ids == ["1abc_A"]
-    assert without_templates.template_alignment_file_path is None
-    assert without_templates.template_entry_chain_ids is None
+    for name in ("cif_direct", "without_templates"):
+        chain = pre.input_set.queries[name].chains[0]
+        assert chain.template_alignment_file_path is None
+        assert chain.template_entry_chain_ids is None
 
 
 # ---------------------------------------------------------------------------
@@ -919,31 +847,31 @@ MMCIFS_DIR = Path(openfold3.__file__).parent / "tests" / "test_data" / "mmcifs"
 TEMPLATE_CIF = "2q2k.cif"
 
 
+def _m8_hit(path: Path, template_id: str, n: int) -> Path:
+    """Minimal ColabFold-style m8: one full-length, identical hit."""
+    return _write_file(
+        path,
+        f"101\t{template_id}\t1.000\t{n}\t0\t0\t1\t{n}\t1\t{n}\t1.0E-40\t300\t{n}M\n",
+    )
+
+
 def _two_source_query_set(tmp_path: Path, order: list[str]) -> InferenceQuerySet:
-    """Two queries sharing one sequence, each with a different template source.
+    """Two queries sharing one sequence, each with a different template alignment.
 
     2q2k chains B and C are identical 70-residue proteins, so both are valid
     templates for the same query sequence and the two sources stay distinguishable:
 
-      q_custom     CIF-direct, chain B pinned      -> 2q2k_B
+      q_custom     alignment (.m8) hitting 2q2k_B  -> 2q2k_B
       q_colabfold  alignment (.m8) hitting 2q2k_C  -> 2q2k_C
 
     Each yields exactly that when it is the only query in the set.
     """
-    cif_path = tmp_path / TEMPLATE_CIF
-    shutil.copy(MMCIFS_DIR / TEMPLATE_CIF, cif_path)
-    seq = get_asym_id_to_canonical_seq_dict(_load_ciffile(cif_path))["B"]
-
-    # Minimal ColabFold-style m8: one full-length, identical hit against chain C.
-    n = len(seq)
-    aln_path = _write_file(
-        tmp_path / "colabfold_template.m8",
-        f"101\t2q2k_C\t1.000\t{n}\t0\t0\t1\t{n}\t1\t{n}\t1.0E-40\t300\t{n}M\n",
-    )
-
-    sources = {
-        "q_custom": {"template_cif_paths": [cif_path], "template_cif_chain_ids": ["B"]},
-        "q_colabfold": {"template_alignment_file_path": aln_path},
+    seq = get_asym_id_to_canonical_seq_dict(_load_ciffile(MMCIFS_DIR / TEMPLATE_CIF))[
+        "B"
+    ]
+    alignments = {
+        "q_custom": _m8_hit(tmp_path / "custom_template.m8", "2q2k_B", len(seq)),
+        "q_colabfold": _m8_hit(tmp_path / "colabfold_template.m8", "2q2k_C", len(seq)),
     }
     return InferenceQuerySet(
         queries={
@@ -953,7 +881,7 @@ def _two_source_query_set(tmp_path: Path, order: list[str]) -> InferenceQuerySet
                         molecule_type="protein",
                         chain_ids=["A"],
                         sequence=seq,
-                        **sources[name],
+                        template_alignment_file_path=alignments[name],
                     )
                 ]
             )
@@ -962,90 +890,11 @@ def _two_source_query_set(tmp_path: Path, order: list[str]) -> InferenceQuerySet
     )
 
 
-def test_cif_direct_mixed_suffixes_use_provided_paths(tmp_path):
-    """CIF-direct mode preserves paths for underscore-containing entry IDs."""
-    plain_path = tmp_path / "2q2k.cif"
-    compressed_path = tmp_path / "2q2k_copy.cif.gz"
-    shutil.copy(MMCIFS_DIR / TEMPLATE_CIF, plain_path)
-    with plain_path.open("rb") as source, gzip.open(compressed_path, "wb") as target:
-        shutil.copyfileobj(source, target)
+def test_cif_direct_chains_are_not_preprocessed(tmp_path):
+    """Pinned CIFs never touch the cache, precache, structure arrays or RCSB.
 
-    query_sequence = get_asym_id_to_canonical_seq_dict(_load_ciffile(plain_path))["B"]
-    query_set = InferenceQuerySet(
-        queries={
-            "mixed_suffixes": Query(
-                chains=[
-                    Chain(
-                        molecule_type="protein",
-                        chain_ids=["A"],
-                        sequence=query_sequence,
-                        template_cif_paths=[plain_path, compressed_path],
-                    )
-                ]
-            )
-        }
-    )
-    config = TemplatePreprocessorSettings(
-        output_directory=tmp_path / "intermediate",
-        fetch_missing_structures=False,
-        n_processes=1,
-    )
-
-    TemplatePreprocessor(query_set, config)()
-
-    chain = query_set.queries["mixed_suffixes"].chains[0]
-    assert chain.template_alignment_file_path is not None
-    assert chain.template_entry_chain_ids == ["2q2k_B", "2q2k_copy_B"]
-
-    with np.load(chain.template_alignment_file_path, allow_pickle=True) as cache:
-        assert cache["2q2k_B"].item()["cif_path"] == str(plain_path)
-        assert cache["2q2k_copy_B"].item()["cif_path"] == str(compressed_path)
-
-
-def test_cif_direct_ignores_same_stem_precache_sequences(tmp_path):
-    """Direct mode aligns against the pinned CIF, not a same-stem precache."""
-    cif_path = tmp_path / TEMPLATE_CIF
-    shutil.copy(MMCIFS_DIR / TEMPLATE_CIF, cif_path)
-    query_sequence = get_asym_id_to_canonical_seq_dict(_load_ciffile(cif_path))["B"]
-
-    precache_directory = tmp_path / "precache"
-    precache_directory.mkdir()
-    np.savez_compressed(
-        precache_directory / "2q2k.npz",
-        release_date="2000-01-01",
-        chain_id_seq_map={"B": "G" * len(query_sequence)},
-    )
-
-    query_set = InferenceQuerySet(
-        queries={
-            "same_stem_precache": Query(
-                chains=[
-                    Chain(
-                        molecule_type="protein",
-                        chain_ids=["A"],
-                        sequence=query_sequence,
-                        template_cif_paths=[cif_path],
-                        template_cif_chain_ids=["B"],
-                    )
-                ]
-            )
-        }
-    )
-    config = TemplatePreprocessorSettings(
-        output_directory=tmp_path / "intermediate",
-        precache_directory=precache_directory,
-        fetch_missing_structures=False,
-        n_processes=1,
-    )
-
-    TemplatePreprocessor(query_set, config)()
-
-    chain = query_set.queries["same_stem_precache"].chains[0]
-    assert chain.template_entry_chain_ids == ["2q2k_B"]
-
-
-def test_cif_direct_template_is_not_written_to_shared_stores(tmp_path):
-    """Pinned CIFs are not copied into shared precache or array stores."""
+    They are read at featurization instead, so an edited file always takes effect.
+    """
     cif_path = tmp_path / "inhouse_model.cif"
     shutil.copy(MMCIFS_DIR / TEMPLATE_CIF, cif_path)
     query_sequence = get_asym_id_to_canonical_seq_dict(_load_ciffile(cif_path))["B"]
@@ -1068,51 +917,53 @@ def test_cif_direct_template_is_not_written_to_shared_stores(tmp_path):
         output_directory=tmp_path / "intermediate",
         create_precache=True,
         preparse_structures=True,
-        fetch_missing_structures=False,
         n_processes=1,
+        worker_pool="thread",
     )
 
-    TemplatePreprocessor(query_set, config)()
+    with patch.object(
+        template_module, "fetch", side_effect=AssertionError("fetched a template")
+    ):
+        TemplatePreprocessor(query_set, config)()
 
     chain = query_set.queries["pinned"].chains[0]
-    assert chain.template_entry_chain_ids == ["inhouse_model_B"]
-    assert not any(config.precache_directory.iterdir())
-    assert not any(config.structure_array_directory.iterdir())
+    assert chain.template_cif_paths == [cif_path]
+    assert chain.template_alignment_file_path is None
+    assert chain.template_entry_chain_ids is None
+    for directory in (
+        config.cache_directory,
+        config.precache_directory,
+        config.structure_array_directory,
+    ):
+        assert (
+            directory is None or not directory.exists() or not any(directory.iterdir())
+        )
 
 
-def test_cif_direct_template_without_release_date_is_kept(tmp_path):
-    """Pinned CIFs without revision metadata remain valid templates."""
-    cif_path = tmp_path / "inhouse_model.cif"
-    cif_file = pdbx.CIFFile.read(MMCIFS_DIR / TEMPLATE_CIF)
-    del cif_file.block["pdbx_audit_revision_history"]
-    cif_file.write(cif_path)
-    query_sequence = get_asym_id_to_canonical_seq_dict(_load_ciffile(cif_path))["B"]
-    query_set = InferenceQuerySet(
-        queries={
-            "undated_pinned": Query(
-                chains=[
-                    Chain(
-                        molecule_type="protein",
-                        chain_ids=["A"],
-                        sequence=query_sequence,
-                        template_cif_paths=[cif_path],
-                        template_cif_chain_ids=["B"],
-                    )
-                ]
-            )
-        }
-    )
-    config = TemplatePreprocessorSettings(
-        output_directory=tmp_path / "intermediate",
-        max_release_date=datetime(2000, 1, 1),
+def test_template_hit_twice_is_recorded_once(tmp_path):
+    """A template the alignment hits twice yields one template ID.
+
+    The cache entry is keyed by template ID, so the IDs written back to the chain must
+    agree with it.
+    """
+    iqs = _two_source_query_set(tmp_path, ["q_colabfold"])
+    aln_path = Path(iqs.queries["q_colabfold"].chains[0].template_alignment_file_path)
+    aln_path.write_text(aln_path.read_text() * 2)
+    structure_dir = tmp_path / "template_structures"
+    structure_dir.mkdir()
+    shutil.copy(MMCIFS_DIR / TEMPLATE_CIF, structure_dir / TEMPLATE_CIF)
+    settings = TemplatePreprocessorSettings(
+        mode="predict",
+        output_directory=tmp_path / "template_data",
+        structure_directory=structure_dir,
         fetch_missing_structures=False,
         n_processes=1,
+        worker_pool="thread",
     )
 
-    TemplatePreprocessor(query_set, config)()
+    TemplatePreprocessor(input_set=iqs, config=settings)()
 
-    chain = query_set.queries["undated_pinned"].chains[0]
-    assert chain.template_entry_chain_ids == ["inhouse_model_B"]
+    assert iqs.queries["q_colabfold"].chains[0].template_entry_chain_ids == ["2q2k_C"]
 
 
 @pytest.mark.parametrize(
@@ -1151,7 +1002,7 @@ def test_template_sources_do_not_collide_across_queries(tmp_path, order):
     colabfold = iqs.queries["q_colabfold"].chains[0]
 
     assert custom.template_entry_chain_ids == ["2q2k_B"], (
-        "the custom CIF query did not get its own template"
+        "the custom alignment query did not get its own template"
     )
     assert colabfold.template_entry_chain_ids == ["2q2k_C"], (
         "the ColabFold query did not get its own template"
@@ -1197,7 +1048,7 @@ def test_requeued_query_set_keeps_cached_templates(tmp_path):
 
     Run 1 preprocesses a ColabFold alignment and writes the cache entry path and
     template ids into the chain. The reused batch mixes that chain, deep-copied
-    from run 1's query set, with a raw CIF source that run 1 never
+    from run 1's query set, with a raw alignment that run 1 never
     processed, so the write-back still runs while the cached entry is bypassed.
     """
     run_1_qs = _two_source_query_set(tmp_path, ["q_colabfold"])
@@ -1278,7 +1129,7 @@ def test_worker_messages_are_written_to_per_process_logs(tmp_path):
     TemplatePreprocessor(input_set=iqs, config=settings)()
 
     log_text = "".join(log.read_text() for log in settings.log_directory.glob("*.log"))
-    assert "CIF-direct mode" in log_text
+    assert "Parsing template alignment" in log_text
     assert "2q2k B added to cache." in log_text
 
 
@@ -1302,83 +1153,3 @@ def test_worker_messages_are_dropped_without_create_logs(tmp_path, caplog):
         if record.name.startswith("template_preprocess")
     ]
     assert worker_records == []
-
-
-# Testing
-def _cif_direct_query_set(cif_path: Path, chain_id: str = "B") -> InferenceQuerySet:
-    """One query whose only template source is the CIF at `cif_path`."""
-    seq = get_asym_id_to_canonical_seq_dict(_load_ciffile(cif_path))[chain_id]
-    return InferenceQuerySet(
-        queries={
-            "q_custom": Query(
-                chains=[
-                    Chain(
-                        molecule_type=MoleculeType.PROTEIN,
-                        chain_ids=["A"],
-                        sequence=seq,
-                        template_cif_paths=[cif_path],
-                        template_cif_chain_ids=[chain_id],
-                    )
-                ]
-            )
-        }
-    )
-
-
-def _run_preprocessor(iqs: InferenceQuerySet, tmp_path: Path, structure_dir: Path):
-    settings = TemplatePreprocessorSettings(
-        mode="predict",
-        output_directory=tmp_path / "template_data",
-        structure_directory=structure_dir,
-        # CIF-direct mode supplies its own coordinates, so nothing should be fetched.
-        fetch_missing_structures=False,
-        n_processes=1,
-    )
-    TemplatePreprocessor(input_set=iqs, config=settings)()
-    return iqs.queries["q_custom"].chains[0]
-
-
-def test_cif_direct_template_does_not_need_the_structure_directory(tmp_path):
-    """A pinned CIF is a complete coordinate source on its own.
-
-    The query supplies `template_cif_paths`, so preprocessing has the coordinates in
-    hand. It nevertheless looks the template up as
-    `<structure_directory>/<stem>.cif` and, finding nothing there with fetching off,
-    drops the template entirely. The provided file is used only for the alignment.
-
-    Regression test for https://github.com/aqlaboratory/openfold-3/issues/406
-    """
-    cif_path = tmp_path / TEMPLATE_CIF
-    shutil.copy(MMCIFS_DIR / TEMPLATE_CIF, cif_path)
-    structure_dir = tmp_path / "template_structures"
-    structure_dir.mkdir()  # deliberately empty
-
-    chain = _run_preprocessor(_cif_direct_query_set(cif_path), tmp_path, structure_dir)
-
-    assert chain.template_entry_chain_ids == ["2q2k_B"], (
-        "the pinned CIF was ignored because no copy was staged under its PDB ID"
-    )
-
-
-def test_cif_direct_template_filename_need_not_be_a_pdb_id(tmp_path):
-    """A pinned CIF stays usable when its filename is not a PDB ID.
-
-    Identical coordinates and sequence to the case above; only the filename differs.
-    Because the template is looked up by filename stem, a name that is not a PDB ID
-    resolves to nothing (and, with fetching enabled, to a failed RCSB download), so
-    the query silently runs template-free.
-
-    Regression test for https://github.com/aqlaboratory/openfold-3/issues/406
-    """
-    cif_path = tmp_path / "2q2k_notpdb.cif"
-    shutil.copy(MMCIFS_DIR / TEMPLATE_CIF, cif_path)
-    structure_dir = tmp_path / "template_structures"
-    structure_dir.mkdir()
-    # The deposited entry *is* staged: only the pinned file's name is unusual.
-    shutil.copy(MMCIFS_DIR / TEMPLATE_CIF, structure_dir / TEMPLATE_CIF)
-
-    chain = _run_preprocessor(_cif_direct_query_set(cif_path), tmp_path, structure_dir)
-
-    assert chain.template_entry_chain_ids, (
-        "a valid template was dropped because its filename is not a PDB ID"
-    )

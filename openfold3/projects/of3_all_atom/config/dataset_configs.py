@@ -405,6 +405,8 @@ class InferenceJobConfig(BaseModel):
     msa: MSASettings = MSASettings()
     template: TemplateSettings = TemplateSettings()
     template_preprocessor_settings: TemplatePreprocessorSettings
+    # Gates CIF-direct templates, which bypass template preprocessing
+    use_templates: bool = True
     pocket_sampling: PocketSamplingSettings = PocketSamplingSettings()
 
 

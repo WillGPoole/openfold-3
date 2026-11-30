@@ -15,7 +15,29 @@
 import torch
 from biotite.structure import AtomArray
 
+import openfold3.core.data.framework.data_module as data_module_module
 from openfold3.core.data.framework.data_module import DataModule
+
+
+def test_dataloader_worker_init_configures_console_logging(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        data_module_module,
+        "pl_worker_init_function",
+        lambda worker_id, rank: calls.append(("seed", worker_id, rank)),
+    )
+    monkeypatch.setattr(
+        data_module_module.logging,
+        "basicConfig",
+        lambda **kwargs: calls.append(("logging", kwargs)),
+    )
+
+    data_module_module._initialize_dataloader_worker(worker_id=2, rank=7)
+
+    assert calls == [
+        ("seed", 2, 7),
+        ("logging", {"level": data_module_module.logging.INFO, "force": True}),
+    ]
 
 
 def test_transfer_batch_to_device_passes_atom_arrays_through():

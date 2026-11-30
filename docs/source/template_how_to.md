@@ -200,6 +200,8 @@ In CIF direct mode, the system automatically:
 
 For multi-chain CIF files, only the best matching chain per file is used.
 
+Both the alignment and the template coordinates come from the provided file, which is read when the model inputs are built. CIF-direct templates skip template preprocessing entirely: nothing is cached, precached or fetched, and the template structure directory is never consulted. Editing a template file therefore always takes effect on the next run.
+
 #### Usage Example
 
 Specify `template_cif_paths` instead of `template_alignment_file_path` in your query JSON:
@@ -246,6 +248,8 @@ Only chains with a score (sequence identity × coverage) above this threshold wi
 - Template structures must be in CIF format; gzip-compressed `.cif.gz` files are supported
 - Currently supported for protein chains only
 - For multi-chain CIF files, the system automatically selects the best matching chain per file
+- Missing or unreadable files are skipped with a warning; the remaining files are still used
+- `max_release_date` and the template sequence filters do not apply; at most `template.n_templates` templates are used, best scoring first
 
 (3-optimizations-for-high-throughput-workflows)=
 ## 3. Optimizations for High-Throughput Workflows

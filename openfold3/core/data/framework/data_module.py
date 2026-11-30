@@ -82,6 +82,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _initialize_dataloader_worker(worker_id: int, rank: int) -> None:
+    pl_worker_init_function(worker_id, rank=rank)
+    logging.basicConfig(level=logging.INFO, force=True)
+
+
 class DatasetMode(enum.Enum):
     """Enum for dataset modes."""
 
@@ -541,7 +546,7 @@ class DataModule(pl.LightningDataModule):
         # self.data_seed). Model seeding uses the RankSpecificSeedCallback
         # instead of pl.seed_everything(workers=True), so this function is
         # passed explicitly here.
-        worker_init_fn = partial(pl_worker_init_function, rank=self.global_rank)
+        worker_init_fn = partial(_initialize_dataloader_worker, rank=self.global_rank)
 
         logger.debug(
             f"Creating {mode} dataloader: "
@@ -629,9 +634,9 @@ class DataModule(pl.LightningDataModule):
     def state_dict(self):
         state = {
             "next_dataset_indices": self.next_dataset_indices,
-            "next_epoch": self.trainer.current_epoch + 1
-            if self.trainer is not None
-            else 1,
+            "next_epoch": (
+                self.trainer.current_epoch + 1 if self.trainer is not None else 1
+            ),
         }
         logger.debug(f"Saving DataModule state dict: {state}")
         return state

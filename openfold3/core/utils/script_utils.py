@@ -16,7 +16,6 @@ import logging
 import platform
 import resource
 
-logging.basicConfig()
 logger = logging.getLogger(__name__)
 
 

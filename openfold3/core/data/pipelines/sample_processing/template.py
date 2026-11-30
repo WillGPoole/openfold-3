@@ -27,6 +27,7 @@ from openfold3.core.data.primitives.quality_control.logging_utils import (
 from openfold3.core.data.primitives.structure.template import (
     TemplateSliceCollection,
     align_template_to_query,
+    build_direct_template_slices,
     sample_templates,
 )
 from openfold3.core.data.resources.residues import MoleculeType
@@ -46,6 +47,7 @@ def process_template_structures_of3(
     ccd: CIFFile | None,
     use_roda_monomer_format: bool = False,
     cif_assembly_cache: dict[str, tuple] | None = None,
+    cif_direct_min_score: float = 0.1,
 ) -> TemplateSliceCollection:
     """Processes template structures for all chains of a given target structure.
 
@@ -72,7 +74,8 @@ def process_template_structures_of3(
             preprocessing.
         assembly_data (dict[str, dict[str, Any]]):
             Dict containing the alignment representatives and template IDs for each
-            chain.
+            chain. Chains in CIF-direct mode instead carry `template_cif_paths`,
+            `template_cif_chain_ids` and `query_sequence`.
         template_structures_directory (Path | None):
             The directory where the template structures are stored.
         template_structure_array_directory (Path | None):
@@ -90,6 +93,8 @@ def process_template_structures_of3(
             Optional cache dictionary mapping PDB IDs to (cif_file, atom_array_assembly)
             tuples. Used to avoid re-parsing the same CIF file when multiple chains from
             the same structure are needed. If None, a new cache will be created.
+        cif_direct_min_score (float):
+            Minimum identity x coverage for a CIF-direct template chain to be used.
     Returns:
         TemplateSliceCollection:
             The sliced template atomarrays for each chain in the crop.
@@ -98,11 +103,12 @@ def process_template_structures_of3(
     protein_chain_ids = np.unique(
         atom_array[atom_array.molecule_type_id == MoleculeType.PROTEIN].chain_id
     )
-    if (len(protein_chain_ids) == 0) | (
+    if len(protein_chain_ids) == 0:
+        return TemplateSliceCollection(template_slices={})
+    has_template_directory = not (
         template_structure_array_directory is None
         and template_structures_directory is None
-    ):
-        return TemplateSliceCollection(template_slices={})
+    )
 
     # Initialize CIF assembly cache if not provided (to avoid re-parsing same PDB files)
     if cif_assembly_cache is None:
@@ -116,6 +122,22 @@ def process_template_structures_of3(
         atom_array_query_chain = atom_array[atom_array.chain_id == chain_id]
         # No templates if < 5 tokens in the chain (and crop during training)
         if len(np.unique(atom_array_query_chain.token_id)) < min_n_tokens_per_chain:
+            continue
+
+        chain_data = assembly_data.get(chain_id, {})
+        if chain_data.get("template_cif_paths"):
+            template_slices[chain_id] = build_direct_template_slices(
+                cif_paths=chain_data["template_cif_paths"],
+                cif_chain_ids=chain_data.get("template_cif_chain_ids"),
+                query_sequence=chain_data["query_sequence"],
+                atom_array_query_chain=atom_array_query_chain,
+                n_templates=n_templates,
+                min_score=cif_direct_min_score,
+                ccd=ccd,
+                cif_assembly_cache=cif_assembly_cache,
+            )
+            continue
+        if not has_template_directory:
             continue
 
         # Sample templates and fetch their data from the cache

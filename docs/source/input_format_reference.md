@@ -140,7 +140,7 @@ MSA usage toggles (`use_msas`, `use_main_msas`, `use_paired_msas`) are set at th
   - `template_cif_paths` *(list[str], optional, default = null)*
     - List of paths to CIF files, including gzip-compressed `.cif.gz` files, to use as templates for this chain. Compressed files are read directly and do not need to be decompressed first.
     - Enables **CIF-direct template mode**, which parses templates directly from CIF files without requiring pre-computed alignments.
-    - Alignments are computed on-the-fly using Kalign.
+    - Alignments are computed on-the-fly using Kalign, from the same file the coordinates are read from. Files are never cached or fetched; missing files are skipped with a warning.
     - This is useful when you have known template structures but no pre-computed MSA/template alignments.
     - Example: `["/path/to/template1.cif.gz", "/path/to/template2.cif"]`
 

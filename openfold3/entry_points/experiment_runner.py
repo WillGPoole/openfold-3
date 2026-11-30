@@ -429,10 +429,8 @@ class ExperimentRunner(ABC):
                 "To be implemented by `InferenceExperimentRunner`"
             )
         else:
-            raise ValueError(
-                f"""Invalid mode argument: {self.mode}. Choose one of "
-                "'train', 'test', 'predict', 'eval'."""
-            )
+            raise ValueError(f"""Invalid mode argument: {self.mode}. Choose one of "
+                "'train', 'test', 'predict', 'eval'.""")
 
         return target_method(
             model=self.lightning_module,
@@ -944,6 +942,7 @@ class InferenceExperimentRunner(ExperimentRunner):
             msa=self.dataset_config_kwargs.msa,
             template=self.dataset_config_kwargs.template,
             template_preprocessor_settings=self.experiment_config.template_preprocessor_settings,
+            use_templates=self.use_templates,
             pocket_sampling=self.dataset_config_kwargs.pocket_sampling,
         )
         inference_spec = InferenceDatasetSpec(config=inference_config)

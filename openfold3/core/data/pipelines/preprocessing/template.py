@@ -53,7 +53,6 @@ from openfold3.core.data.io.s3 import open_local_or_s3
 from openfold3.core.data.io.sequence.fasta import get_chain_id_to_seq_from_fasta
 from openfold3.core.data.io.sequence.template import (
     A3mParser,
-    CifDirectParser,
     TemplateData,
     parse_entry_chain_id,
     parse_hmmsearch_sto,
@@ -117,40 +116,21 @@ from openfold3.projects.of3_all_atom.config.inference_query_format import (
 logger = logging.getLogger(__name__)
 
 
-def _get_cif_entry_id_and_filename(cif_path: Path) -> TemplateEntry:
-    """Return the entry ID and filename for a direct CIF input.
-
-    ``Path.stem`` only removes the final suffix, so using it for a compressed CIF
-    such as ``3mb6.cif.gz`` would incorrectly produce ``3mb6.cif``. Direct CIF
-    inputs support exactly the two filename forms handled here.
-    """
-    return TemplateEntry.from_cif_path(cif_path)
-
-
 # TODO: rename variables to be PDB-agnostic
 # --- Template alignment preprocessing ---
 # Step 1/3: Create sequence cache for template structures
 def create_template_precache_entry_for_template(
     template_pdb_id: str,
     template_structure_path: Path,
-    template_structures_directory: Path,
-    template_structures_filename: str,
     template_precache_dir: Path,
-    template_file_format: str,
 ) -> None:
     """Creates a sequence cache for a template structure.
 
     Args:
         template_pdb_id (str):
             The PDB ID of the template structure.
-        template_structure_path (Path):
-            The already-resolved path to the template structure.
-        template_structures_directory (Path):
-            Path to the directory containing template structures in mmCIF format.
         template_precache_dir (Path):
             Path to directory where the sequence cache will be saved for the template.
-        template_file_format (str):
-            File format of the template structures.
     """
 
     template_process_logger = TEMPLATE_PROCESS_LOGGER.get()
@@ -1528,62 +1508,35 @@ def preprocess_template_structures(
             wrapped_template_structure_preprocessor(template_entry)
 
 
-def build_template_cache_key(
-    *,
-    sequence: str,
-    aln_path: Path | None = None,
-    cif_paths: list[Path] | None = None,
-    cif_chain_ids: list[str | None] | None = None,
-) -> str | None:
+def build_template_cache_key(*, sequence: str, aln_path: Path) -> str:
     """Builds the cache key identifying one chain's template preprocessing result.
 
     A template cache entry is the answer to "which templates does *this sequence*
-    have, *from this source*". Keying on the sequence alone makes two queries that
-    share a sequence but declare different template sources collide, so the source is
+    have, *from this alignment*". Keying on the sequence alone makes two queries that
+    share a sequence but declare different alignments collide, so the alignment is
     part of the key.
 
     The key is a filename-safe, human-readable composite that names each component
     rather than folding everything into one opaque digest, e.g.::
 
-        seq-<sha256 of the sequence>.cif-<sha256 of the CIF contents + chain picks>
         seq-<sha256 of the sequence>.aln-<sha256 of the alignment file contents>
 
-    Sources are hashed by *content*, so editing a template CIF or realigning without
-    renaming the file invalidates the entry instead of silently reusing it.
+    The alignment is hashed by *content*, so realigning without renaming the file
+    invalidates the entry instead of silently reusing it. CIF-direct templates are
+    never cached and have no key.
 
     Args:
         sequence (str):
             The query chain sequence.
-        aln_path (Path | None):
-            Template alignment file, for alignment mode (e.g. the ColabFold .m8).
-        cif_paths (list[Path] | None):
-            Template CIF files, for CIF-direct mode.
-        cif_chain_ids (list[str | None] | None):
-            Per-CIF chain selection, positionally paired with `cif_paths`.
+        aln_path (Path):
+            Template alignment file (e.g. the ColabFold .m8).
 
     Returns:
-        str | None:
-            The cache key, or None if the chain declares no template source.
+        str:
+            The cache key.
     """
     seq_part = f"seq-{get_sequence_hash(sequence)}"
-
-    if aln_path is not None:
-        return f"{seq_part}.aln-{get_file_content_hash(Path(aln_path))}"
-
-    if cif_paths:
-        # Pair each CIF with its chain pick *before* sorting: the chain IDs are
-        # positional, so sorting the paths alone would scramble the pairing.
-        chain_ids = cif_chain_ids or [None] * len(cif_paths)
-        pairs = sorted(
-            (str(path), chain_id)
-            for path, chain_id in zip(cif_paths, chain_ids, strict=True)
-        )
-        parts = []
-        for path, chain_id in pairs:
-            parts.extend((Path(path), chain_id))
-        return f"{seq_part}.cif-{get_file_content_hash(*parts)}"
-
-    return None
+    return f"{seq_part}.aln-{get_file_content_hash(Path(aln_path))}"
 
 
 def _is_template_cache_entry(path: Path | str | None) -> bool:
@@ -1620,43 +1573,18 @@ class TemplatePreprocessorInputTrain(BaseModel):
 
 
 class TemplatePreprocessorInputInference(BaseModel):
-    aln_path: Path | None = None
+    """Template alignment of one inference query chain."""
+
+    aln_path: Path
     query_seq_str: str
     template_entry_chain_ids: list[str] | None = None
-    template_cif_paths: list[Path] | None = None
-    template_cif_chain_ids: list[str | None] | None = None
 
     @property
-    def cache_key(self) -> str | None:
+    def cache_key(self) -> str:
         """The cache key for this input. See `build_template_cache_key`."""
         return build_template_cache_key(
-            sequence=self.query_seq_str,
-            aln_path=self.aln_path,
-            cif_paths=self.template_cif_paths,
-            cif_chain_ids=self.template_cif_chain_ids,
+            sequence=self.query_seq_str, aln_path=self.aln_path
         )
-
-    @model_validator(mode="after")
-    def validate_inputs(self) -> "TemplatePreprocessorInputInference":
-        """Validate template input consistency."""
-        if self.aln_path is not None and self.template_cif_paths is not None:
-            raise ValueError(
-                "Cannot provide both 'aln_path' and 'template_cif_paths'. "
-                "Choose one mode: alignment-based or CIF-direct."
-            )
-
-        if self.template_cif_chain_ids is not None:
-            if self.template_cif_paths is None:
-                raise ValueError(
-                    "'template_cif_chain_ids' requires 'template_cif_paths'"
-                )
-            if len(self.template_cif_chain_ids) != len(self.template_cif_paths):
-                raise ValueError(
-                    f"Length mismatch: {len(self.template_cif_paths)} CIF files "
-                    f"but {len(self.template_cif_chain_ids)} chain IDs"
-                )
-
-        return self
 
 
 class TemplatePreprocessorSettings(BaseModel):
@@ -1691,6 +1619,9 @@ class TemplatePreprocessorSettings(BaseModel):
             structure it is provided for as a template.
         max_templates (int):
             Maximum number of valid templates to keep per query chain after filtering.
+        cif_direct_min_score (float):
+            Minimum identity x coverage for a CIF-direct template chain to be used.
+            Applied at featurization; CIF-direct templates are not preprocessed.
         min_f_resolved (float):
             Minimum fraction of resolved residues (n resolved / n total) needed for a
             template to be considered valid. NOTE that this is only used if the template
@@ -1813,19 +1744,6 @@ class TemplatePreprocessorSettings(BaseModel):
             self._implicit_paths.add("output_directory")
 
         self._set_derived_output_directories()
-        output_is_implicit = "output_directory" in self._implicit_paths
-        for field_name, directory in (
-            ("output_directory", self.output_directory),
-            ("structure_directory", self.structure_directory),
-            ("cache_directory", self.cache_directory),
-            ("precache_directory", self.precache_directory),
-            ("structure_array_directory", self.structure_array_directory),
-            ("log_directory", self.log_directory),
-        ):
-            if directory is not None and (
-                not output_is_implicit or field_name not in self._implicit_paths
-            ):
-                directory.mkdir(parents=True, exist_ok=True)
         return self
 
     def _set_derived_output_directories(self) -> None:
@@ -1921,8 +1839,6 @@ class TemplatePreprocessor:
         self.max_templates = config.max_templates
         self.template_alignment_directory = config.template_alignment_directory
         self.alignment_representatives_fasta = config.alignment_representatives_fasta
-
-        self.cif_direct_min_score = config.cif_direct_min_score
 
         self.fetch_missing_structures = config.fetch_missing_structures
         self.create_precache = config.create_precache
@@ -2091,38 +2007,30 @@ class TemplatePreprocessor:
                 if chain.molecule_type not in self.moltypes:
                     continue
 
-                # CASE 1: Alignment file mode
-                if chain.template_alignment_file_path is not None:
-                    # A reused query set points this field at the cache entry
-                    # the previous run wrote; it is already preprocessed.
-                    if _is_template_cache_entry(chain.template_alignment_file_path):
-                        continue
-                    template_input = TemplatePreprocessorInputInference(
-                        aln_path=Path(chain.template_alignment_file_path),
-                        query_seq_str=chain.sequence,
-                        template_entry_chain_ids=chain.template_entry_chain_ids,
-                        template_cif_paths=None,
-                    )
+                # CIF-direct templates are built at featurization, never cached
+                if chain.template_cif_paths is not None:
+                    continue
 
-                # CASE 2: CIF-direct mode
-                elif chain.template_cif_paths is not None:
-                    template_input = TemplatePreprocessorInputInference(
-                        aln_path=None,
-                        query_seq_str=chain.sequence,
-                        template_entry_chain_ids=None,
-                        template_cif_paths=chain.template_cif_paths,
-                        template_cif_chain_ids=chain.template_cif_chain_ids,
-                    )
-
-                else:
+                if chain.template_alignment_file_path is None:
                     print(
                         f"Warning: No template data provided for chain "
                         f"{chain.chain_ids} of query {query_name}, skipping..."
                     )
                     continue
 
+                # A reused query set points this field at the cache entry the
+                # previous run wrote; it is already preprocessed.
+                if _is_template_cache_entry(chain.template_alignment_file_path):
+                    continue
+
+                template_input = TemplatePreprocessorInputInference(
+                    aln_path=Path(chain.template_alignment_file_path),
+                    query_seq_str=chain.sequence,
+                    template_entry_chain_ids=chain.template_entry_chain_ids,
+                )
+
                 # Chains collapse into one input only when both their sequence and
-                # their template source match, so first one wins per cache key
+                # their alignment match, so first one wins per cache key
                 inputs.setdefault(template_input.cache_key, template_input)
 
         self.inputs = inputs
@@ -2180,19 +2088,17 @@ class TemplatePreprocessor:
                 # cannot match its name, which hashes the original alignment.
                 if _is_template_cache_entry(chain.template_alignment_file_path):
                     continue
-                # Must be derived from the chain's *declared* template source, before
+                # Must be derived from the chain's *declared* alignment, before
                 # `template_alignment_file_path` is overwritten with the cache path
-                # below. A chain that declared no source has no key and is left alone,
-                # rather than inheriting the entry of another query that happens to
-                # share its sequence.
+                # below. A chain without one (incl. CIF-direct) is left alone, rather
+                # than inheriting the entry of another query that happens to share its
+                # sequence.
+                if chain.template_alignment_file_path is None:
+                    continue
                 cache_key = build_template_cache_key(
                     sequence=chain.sequence,
                     aln_path=chain.template_alignment_file_path,
-                    cif_paths=chain.template_cif_paths,
-                    cif_chain_ids=chain.template_cif_chain_ids,
                 )
-                if cache_key is None:
-                    continue
 
                 # Add new npz file path to the chain
                 template_cache_entry_file = self.cache_directory / f"{cache_key}.npz"
@@ -2234,7 +2140,10 @@ class TemplatePreprocessor:
                     pass
 
         else:
-            print("No chains with templates to preprocess.")
+            logger.info(
+                "No template alignments to preprocess. Direct CIF templates, if "
+                "provided, are handled during featurization."
+            )
             return
 
         # Update the dataset cache/inference query set with the preprocessed template
@@ -2243,97 +2152,6 @@ class TemplatePreprocessor:
             self._update_dataset_cache()
         elif isinstance(self.input_set, InferenceQuerySet):
             self._update_inference_query_set()
-
-    def _parse_templates_from_cif_files(
-        self,
-        input_data: TemplatePreprocessorInputInference,
-    ) -> dict[int, TemplateData]:
-        """Parse templates from CIF files in CIF-direct mode.
-
-        Args:
-            input_data: Input data containing CIF file paths
-
-        Returns:
-            Dictionary mapping indices to TemplateData objects
-        """
-        worker_logger = self._worker_logger()
-        worker_logger.info(
-            "CIF-direct mode: "
-            f"Processing {len(input_data.template_cif_paths)} CIF files"
-        )
-
-        templates = {}
-        parser = CifDirectParser(
-            max_sequences=None,
-            min_score_threshold=self.cif_direct_min_score,
-        )
-
-        worker_logger.info(
-            f"Processing {len(input_data.template_cif_paths)} CIF files "
-            "in CIF-direct mode..."
-        )
-
-        for idx, cif_path in enumerate(input_data.template_cif_paths):
-            try:
-                if not cif_path.exists():
-                    worker_logger.warning(f"CIF file not found: {cif_path}")
-                    continue
-
-                entry_id = _get_cif_entry_id_and_filename(cif_path).entry_id
-
-                specified_chain_id = None
-                if input_data.template_cif_chain_ids is not None:
-                    specified_chain_id = input_data.template_cif_chain_ids[idx]
-
-                cif_file = _load_ciffile(cif_path)
-                chain_id_seq_map = get_asym_id_to_canonical_seq_dict(cif_file)
-
-                cif_templates = parser(
-                    cif_file_path=cif_path,
-                    query_seq_str=input_data.query_seq_str,
-                    chain_id_seq_map=chain_id_seq_map,
-                    entry_id=entry_id,
-                    specified_chain_id=specified_chain_id,
-                )
-
-                if cif_templates:
-                    template = cif_templates[0]
-                    template = template._replace(index=idx, cif_path=cif_path)
-                    templates[idx] = template
-
-                    worker_logger.info(
-                        f"Selected chain {template.chain_id} from {entry_id} "
-                        f"(seq_id={template.seq_id:.3f}, "
-                        f"q_cov={template.q_cov:.3f})"
-                    )
-
-            except Exception as e:
-                worker_logger.warning(f"Failed to process CIF file {cif_path}: {e}")
-                continue
-
-        if templates:
-            templates_list = list(templates.values())
-            templates_list.sort(
-                key=lambda t: t.seq_id * (t.q_cov if t.q_cov is not None else 0.0),
-                reverse=True,
-            )
-            templates = {i: t._replace(index=i) for i, t in enumerate(templates_list)}
-
-            worker_logger.info(f"Parsed {len(templates)} templates from CIF files")
-            for t in templates_list[:5]:
-                worker_logger.info(
-                    f"  - {t.entry_id}_{t.chain_id}: "
-                    f"seq_id={t.seq_id:.3f}, q_cov={t.q_cov:.3f}"
-                )
-
-            worker_logger.info(
-                f"Parsed {len(templates)} templates from CIF files, "
-                f"sorted by alignment quality"
-            )
-        else:
-            worker_logger.info("No templates parsed from CIF files")
-
-        return templates
 
     def preprocess_templates(
         self,
@@ -2381,9 +2199,6 @@ class TemplatePreprocessor:
 
     def _resolve_template_structure_file(self, template: TemplateData) -> Path:
         """Resolve the structure path for a parsed template."""
-        if template.cif_path is not None:
-            return template.cif_path
-
         structure_filename = f"{template.entry_id}.{self.structure_file_format}"
         try:
             return resolve_template_structure_path(
@@ -2421,17 +2236,8 @@ class TemplatePreprocessor:
             handler.flush()
 
         # preprocess templates for a single chain
-        # 1. Parse template alignment file or CIF files
-        if isinstance(input_data, TemplatePreprocessorInputInference):
-            if input_data.aln_path is not None:
-                worker_logger.info(
-                    f"Parsing template alignment {input_data.aln_path}..."
-                )
-            elif input_data.template_cif_paths is not None:
-                worker_logger.info(
-                    f"Processing {len(input_data.template_cif_paths)} CIF files "
-                    "in CIF-direct mode..."
-                )
+        # 1. Parse template alignment file
+        worker_logger.info(f"Parsing template alignment {input_data.aln_path}...")
 
         # TODO: 2. if template entry and chain ID list provided in the IQS - skip some
         # below:
@@ -2446,7 +2252,7 @@ class TemplatePreprocessor:
         # max_templates happens per structure in _update_dataset_cache instead.
         is_train = isinstance(input_data, TemplatePreprocessorInputTrain)
         # skip template preprocessing for chain if already done. Keyed on sequence +
-        # template source, so a second chain only short-circuits when it would produce
+        # alignment, so a second chain only short-circuits when it would produce
         # exactly the same cache entry
         if cache_key in self.processed_cache_keys:
             return
@@ -2463,27 +2269,13 @@ class TemplatePreprocessor:
         if not cache_entry_available:
             worker_logger.info(f"Creating new cache entry {template_cache_entry_file}.")
 
-            # Parse templates based on mode
-            if isinstance(input_data, TemplatePreprocessorInputInference):
-                if input_data.aln_path is not None:
-                    templates = parse_template_alignment(
-                        input_data.aln_path,
-                        input_data.query_seq_str,
-                        self.max_sequences_parse,
-                    )
-                elif input_data.template_cif_paths is not None:
-                    templates = self._parse_templates_from_cif_files(input_data)
-                else:
-                    return
-            else:
-                templates = parse_template_alignment(
-                    input_data.aln_path,
-                    input_data.query_seq_str,
-                    self.max_sequences_parse,
-                )
+            templates = parse_template_alignment(
+                input_data.aln_path,
+                input_data.query_seq_str,
+                self.max_sequences_parse,
+            )
             worker_logger.info(f"Parsed {len(templates)} templates...")
             template_cache_entry = {}
-            template_ids = []
             for _, template in templates.items():
                 # A. Sequence checks
                 if fails_template_sequence_checks(
@@ -2499,9 +2291,8 @@ class TemplatePreprocessor:
                 template_structure_file = self._resolve_template_structure_file(
                     template
                 )
-                is_cif_direct = template.cif_path is not None
-                structure_available = is_cif_direct or template_structure_file.exists()
-                if self.precache_directory is not None and not is_cif_direct:
+                structure_available = template_structure_file.exists()
+                if self.precache_directory is not None:
                     precache_entry_file = (
                         self.precache_directory / f"{template.entry_id}.npz"
                     )
@@ -2509,7 +2300,7 @@ class TemplatePreprocessor:
                 else:
                     precache_entry_file = None
                     precache_entry_available = False
-                if self.structure_array_directory is not None and not is_cif_direct:
+                if self.structure_array_directory is not None:
                     template_structure_array_subdirectory = (
                         self.structure_array_directory / template.entry_id
                     )
@@ -2531,11 +2322,7 @@ class TemplatePreprocessor:
                     f"{template_structure_array_subdirectory}"
                 )
 
-                if (
-                    not is_cif_direct
-                    and not structure_available
-                    and not precache_entry_available
-                ):
+                if not structure_available and not precache_entry_available:
                     message = (
                         "Template raw structure and precache are unavailable:\n"
                         f"  entry_id: {template.entry_id}\n"
@@ -2555,13 +2342,7 @@ class TemplatePreprocessor:
                 # We need
                 # - either the raw template structure
                 # - or the precache entry and the structure arrays both
-                # Dont fetch if the template is CIF-direct -
-                # user may have inputted something not on the PDB
-                if (
-                    not is_cif_direct
-                    and not structure_available
-                    and not precache_entry_available
-                ):
+                if not structure_available and not precache_entry_available:
                     if not self.fetch_missing_structures:
                         worker_logger.info(
                             f"Template structure for {template.entry_id} is "
@@ -2607,21 +2388,8 @@ class TemplatePreprocessor:
                             continue
 
                 # D. Load template structure
-                if is_cif_direct:
-                    worker_logger.info(
-                        f"Loading direct CIF structure {template_structure_file}."
-                    )
-                    cif_file, _ = parse_mmcif(template_structure_file)
-                    chain_id_seq_map = get_asym_id_to_canonical_seq_dict(cif_file)
-                    try:
-                        release_date = get_release_date(
-                            get_cif_block(cif_file)
-                        ).strftime("%Y-%m-%d")
-                    except KeyError:
-                        release_date = None
-
                 # i. from precache if available
-                elif precache_entry_available:
+                if precache_entry_available:
                     worker_logger.info(f"Loading precache entry {precache_entry_file}.")
 
                     with np.load(
@@ -2706,11 +2474,11 @@ class TemplatePreprocessor:
                     template = realigned._replace(index=template.index)
 
                 # F. Apply release date checks
-                if release_date is not None and not isinstance(release_date, datetime):
+                if not isinstance(release_date, datetime):
                     release_date = datetime.strptime(release_date, "%Y-%m-%d")
                 # min_release_date_diff needs the query's release date: applied per
                 # structure in _update_dataset_cache, and not used in predict mode.
-                if release_date is not None and fails_template_release_date_checks(
+                if fails_template_release_date_checks(
                     template_release_date=release_date,
                     query_release_date=None,
                     max_template_release_date=self.max_release_date,
@@ -2742,18 +2510,14 @@ class TemplatePreprocessor:
                         " residue pairs."
                     )
                     continue
-                # `cif_path` is only set in CIF-direct mode and is dropped by `to_dict`
-                # when absent
                 cache_entry = TemplateCacheEntry(
                     index=template.index,
                     release_date=release_date,
                     idx_map=idx_map,
-                    cif_path=template.cif_path,
                 )
                 template_cache_entry[f"{template.entry_id}_{chain_id_matched}"] = (
                     cache_entry.to_dict()
                 )
-                template_ids.append(f"{template.entry_id}_{chain_id_matched}")
                 worker_logger.info(
                     f"{template.entry_id} {template.chain_id} added to cache."
                 )
@@ -2766,7 +2530,7 @@ class TemplatePreprocessor:
             if len(template_cache_entry) > 0:
                 worker_logger.info(f"Found {len(template_cache_entry)} hits.")
                 np.savez_compressed(template_cache_entry_file, **template_cache_entry)
-                self.template_ids_by_cache_key[cache_key] = template_ids
+                self.template_ids_by_cache_key[cache_key] = list(template_cache_entry)
             else:
                 worker_logger.info("Found no hits.")
 

@@ -401,6 +401,9 @@ template_preprocessor_settings:
 
 **Notes:**
 - For multi-chain CIF files, only the best matching chain per file is used as a template
+- Coordinates and alignments both come from the provided file, which is read when the model inputs are built. Nothing is cached or fetched, so edits to a template file always take effect
+- Missing or unreadable files are skipped with a warning
+- `max_release_date` and the template sequence filters are not applied to these templates; at most `template.n_templates` are used, best scoring first
 - The `template_cif_paths` field cannot be used together with `template_alignment_file_path`
 - This mode is currently supported for protein chains only
 
