@@ -99,8 +99,8 @@ class Chain(BaseModel):
         Annotated[list[str], BeforeValidator(_ensure_list)] | None
     ) = None
     template_cif_paths: (
-        Annotated[list[FilePath], BeforeValidator(_ensure_list)] | None
-    ) = None
+        Annotated[list[str], BeforeValidator(_ensure_list)] | None
+    ) = None  # str type to allow missing files which are later skipped with a warning
     template_cif_chain_ids: (
         Annotated[list[str | None], BeforeValidator(_ensure_list)] | None
     ) = None
