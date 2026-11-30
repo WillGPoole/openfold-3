@@ -592,7 +592,6 @@ def test_standalone_template_consumers_keep_compressed_source_path(
 
     preprocessor = preprocessor_cls(settings)
 
-    assert preprocessor.template_entry_ids == ["model_rank_2"]
     assert preprocessor.template_entries == [
         TemplateEntry(entry_id="model_rank_2", path=structure_path)
     ]

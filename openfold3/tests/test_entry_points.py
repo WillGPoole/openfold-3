@@ -1000,6 +1000,7 @@ class TestInferenceCommandLineSettings:
         template_settings = expt_config.template_preprocessor_settings
         assert template_settings.output_directory == explicit_template_output
 
+        explicit_template_output.mkdir(parents=True)
         sentinel = explicit_template_output / "keep-me"
         sentinel.write_text("persistent")
         runner.cleanup_intermediates()

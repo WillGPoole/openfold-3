@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
 from typing import Annotated, Any, NamedTuple
 
 from pydantic import (
@@ -98,9 +99,9 @@ class Chain(BaseModel):
     template_entry_chain_ids: (
         Annotated[list[str], BeforeValidator(_ensure_list)] | None
     ) = None
-    template_cif_paths: (
-        Annotated[list[str], BeforeValidator(_ensure_list)] | None
-    ) = None  # str type to allow missing files which are later skipped with a warning
+    template_cif_paths: Annotated[list[Path], BeforeValidator(_ensure_list)] | None = (
+        None  # Path type to allow missing files which are later skipped with a warning.
+    )
     template_cif_chain_ids: (
         Annotated[list[str | None], BeforeValidator(_ensure_list)] | None
     ) = None

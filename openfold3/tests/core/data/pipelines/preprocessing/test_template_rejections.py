@@ -97,6 +97,7 @@ def _settings(tmp_path: Path, **overrides) -> TemplatePreprocessorSettings:
             **overrides,
         }
     )
+    structure_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy(TEMPLATE_CIF, structure_dir)
     return settings
 

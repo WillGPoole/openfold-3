@@ -2009,10 +2009,14 @@ class TemplatePreprocessor:
 
                 # CIF-direct templates are built at featurization, never cached
                 if chain.template_cif_paths is not None:
+                    logger.info(
+                        f"Pinned CIF templates for chain {chain.chain_ids} of query "
+                        f"{query_name} are handled during featurization."
+                    )
                     continue
 
                 if chain.template_alignment_file_path is None:
-                    print(
+                    logger.warning(
                         f"Warning: No template data provided for chain "
                         f"{chain.chain_ids} of query {query_name}, skipping..."
                     )
@@ -2578,27 +2582,34 @@ class TemplatePrecachePreprocessor:
         self.template_structure_paths = get_template_structure_paths(
             self.structure_directory, self.structure_file_format
         )
-        self.template_entry_ids = list(self.template_structure_paths)
+        self.template_entries = [
+            TemplateEntry(entry_id=entry_id, path=path)
+            for entry_id, path in self.template_structure_paths.items()
+        ]
 
-        if not self.template_entry_ids:
-            print(
+        if not self.template_entries:
+            logger.warning(
                 f"No template structure files found in {self.structure_directory} "
                 f"with format {self.structure_file_format}"
             )
             return
 
-        print(f"Found {len(self.template_entry_ids)} template structures to process.")
+        logger.info(
+            f"Found {len(self.template_entries)} template structures to process."
+        )
 
         if self.structure_array_directory is not None:
-            print(
+            logger.info(
                 "Filtering based on precomputed structure arrays at "
                 f"{self.structure_array_directory}."
             )
         else:
-            print("No structure array directory provided. No additional filtering.")
+            logger.info(
+                "No structure array directory provided. No additional filtering."
+            )
 
     def __call__(self) -> None:
-        if not self.template_entry_ids:
+        if not self.template_entries:
             return
         if self.precache_directory is None:
             raise RuntimeError("Precache output path was not configured")
@@ -2610,7 +2621,7 @@ class TemplatePrecachePreprocessor:
                     self.template_entries,
                     chunksize=self.chunksize,
                 ),
-                total=len(self.template_entry_ids),
+                total=len(self.template_entries),
                 desc="Preprocessing template structures into precache entries",
             ):
                 pass
@@ -2767,19 +2778,22 @@ class TemplateStructurePreprocessor:
         self.template_structure_paths = get_template_structure_paths(
             self.structure_directory, self.structure_file_format
         )
-        self.template_entry_ids = list(self.template_structure_paths)
+        self.template_entries = [
+            TemplateEntry(entry_id=entry_id, path=path)
+            for entry_id, path in self.template_structure_paths.items()
+        ]
 
-        if not self.template_entry_ids:
+        if not self.template_entries:
             print(
                 f"No template structure files found in {self.structure_directory} "
                 f"with format {self.structure_file_format}"
             )
             return
 
-        print(f"Found {len(self.template_entry_ids)} template structures to process.")
+        print(f"Found {len(self.template_entries)} template structures to process.")
 
     def __call__(self) -> None:
-        if not self.template_entry_ids:
+        if not self.template_entries:
             return
         if self.structure_array_directory is None:
             raise RuntimeError("Structure array output path was not configured")
@@ -2791,7 +2805,7 @@ class TemplateStructurePreprocessor:
                     self.template_entries,
                     chunksize=self.chunksize,
                 ),
-                total=len(self.template_entry_ids),
+                total=len(self.template_entries),
                 desc="Preprocessing template structures into structure arrays",
             ):
                 pass

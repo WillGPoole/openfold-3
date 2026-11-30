@@ -123,6 +123,7 @@ def run_template_preprocessing(
             f"Writing to {output_directory} would overwrite the input set "
             f"{input_set_path}."
         )
+    output_directory.mkdir(parents=True, exist_ok=True)
     settings = resolve_template_preprocessor_settings(
         settings_kwargs=settings_kwargs,
         input_set_type=input_set_type,
